@@ -35,12 +35,19 @@ function getSharedSegmenter() {
     sharedSegmenterPromise = (async () => {
       const vision = await import(MEDIAPIPE_BUNDLE);
       const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM);
+      // Use CPU (WASM SIMD) delegate: GPU delegate calls gl.readPixels(RED, FLOAT)
+      // on non-iOS devices, which silently returns all zeros on PowerVR GPUs
+      // (Pixel 10/11) and Firefox. CPU is ~15-30ms per cached 256px snapshot.
       return vision.ImageSegmenter.createFromOptions(fileset, {
-        baseOptions: { modelAssetPath: MEDIAPIPE_MODEL, delegate: 'GPU' },
+        baseOptions: { modelAssetPath: MEDIAPIPE_MODEL, delegate: 'CPU' },
         outputCategoryMask: false,
         outputConfidenceMasks: true,
       });
-    })();
+    })().catch((err) => {
+      sharedSegmenterPromise = null;
+      console.warn('[frigate-cutouts-card] Failed to initialize MediaPipe segmenter:', err);
+      throw err;
+    });
   }
   return sharedSegmenterPromise;
 }
@@ -473,66 +480,81 @@ class FrigateCutoutsBase extends HTMLElement {
     const contrast = Number(this.config.contrast) || 1.18;
 
     const bmp = await createImageBitmap(blob);
-    const sx = cropBox ? Math.round(cropBox[0] * bmp.width) : 0;
-    const sy = cropBox ? Math.round(cropBox[1] * bmp.height) : 0;
-    const sWidth = cropBox ? Math.max(1, Math.round(cropBox[2] * bmp.width)) : bmp.width;
-    const sHeight = cropBox ? Math.max(1, Math.round(cropBox[3] * bmp.height)) : bmp.height;
+    let w, h, src, maskCanvas, fgCount = 0, maskLength = 0;
+    try {
+      const sx = cropBox ? Math.round(cropBox[0] * bmp.width) : 0;
+      const sy = cropBox ? Math.round(cropBox[1] * bmp.height) : 0;
+      const sWidth = cropBox ? Math.max(1, Math.round(cropBox[2] * bmp.width)) : bmp.width;
+      const sHeight = cropBox ? Math.max(1, Math.round(cropBox[3] * bmp.height)) : bmp.height;
 
-    // Render output at up to 480px for crisp Retina/3x mobile display; use higher seg resolution for groups/full frames
-    const outScale = Math.min(1, 480 / Math.max(sWidth, sHeight));
-    const w = Math.max(1, Math.round(sWidth * outScale));
-    const h = Math.max(1, Math.round(sHeight * outScale));
+      // Render output at up to 480px for crisp Retina/3x mobile display; use higher seg resolution for groups/full frames
+      const outScale = Math.min(1, 480 / Math.max(sWidth, sHeight));
+      w = Math.max(1, Math.round(sWidth * outScale));
+      h = Math.max(1, Math.round(sHeight * outScale));
 
-    const segMax = isFullFrame ? (cropBox ? 384 : 512) : 256;
-    const segScale = Math.min(1, segMax / Math.max(sWidth, sHeight));
-    const sw = Math.max(1, Math.round(sWidth * segScale));
-    const sh = Math.max(1, Math.round(sHeight * segScale));
+      const segMax = isFullFrame ? (cropBox ? 384 : 512) : 256;
+      const segScale = Math.min(1, segMax / Math.max(sWidth, sHeight));
+      const sw = Math.max(1, Math.round(sWidth * segScale));
+      const sh = Math.max(1, Math.round(sHeight * segScale));
 
-    const raw = document.createElement('canvas');
-    raw.width = sw; raw.height = sh;
-    const rctx = raw.getContext('2d');
-    rctx.drawImage(bmp, sx, sy, sWidth, sHeight, 0, 0, sw, sh);
-    const brightness = this.computeAdaptiveBrightness(rctx, sw, sh, targetLum);
+      const raw = document.createElement('canvas');
+      raw.width = sw; raw.height = sh;
+      const rctx = raw.getContext('2d');
+      rctx.drawImage(bmp, sx, sy, sWidth, sHeight, 0, 0, sw, sh);
+      const brightness = this.computeAdaptiveBrightness(rctx, sw, sh, targetLum);
 
-    const segCanvas = document.createElement('canvas');
-    segCanvas.width = sw; segCanvas.height = sh;
-    const segCtx = segCanvas.getContext('2d');
-    segCtx.filter = `brightness(${brightness.toFixed(2)}) contrast(${contrast}) saturate(1.06)`;
-    segCtx.drawImage(bmp, sx, sy, sWidth, sHeight, 0, 0, sw, sh);
-    segCtx.filter = 'none';
+      const segCanvas = document.createElement('canvas');
+      segCanvas.width = sw; segCanvas.height = sh;
+      const segCtx = segCanvas.getContext('2d');
+      segCtx.filter = `brightness(${brightness.toFixed(2)}) contrast(${contrast}) saturate(1.06)`;
+      segCtx.drawImage(bmp, sx, sy, sWidth, sHeight, 0, 0, sw, sh);
+      segCtx.filter = 'none';
 
-    const res = segmenter.segment(segCanvas);
-    const mask = res.confidenceMasks[0].getAsFloat32Array();
+      const res = segmenter.segment(segCanvas);
+      try {
+        const confMask = res?.confidenceMasks?.[0];
+        const mask = confMask ? confMask.getAsFloat32Array() : null;
+        const mw = confMask?.width || sw;
+        const mh = confMask?.height || sh;
 
-    // Build smooth alpha mask at seg resolution
-    const maskCanvas = document.createElement('canvas');
-    maskCanvas.width = sw; maskCanvas.height = sh;
-    const mctx = maskCanvas.getContext('2d');
-    const maskImg = mctx.createImageData(sw, sh);
-    const md = maskImg.data;
+        // Build smooth alpha mask at seg resolution
+        maskCanvas = document.createElement('canvas');
+        maskCanvas.width = mw; maskCanvas.height = mh;
+        if (mask && mask.length) {
+          const mctx = maskCanvas.getContext('2d');
+          const maskImg = mctx.createImageData(mw, mh);
+          const md = maskImg.data;
 
-    const low = Math.max(0.05, threshold - 0.2);
-    let fgCount = 0;
-    for (let i = 0; i < mask.length; i++) {
-      const c = mask[i];
-      const alpha = c >= threshold ? 255 : c > low ? Math.round(((c - low) / (threshold - low)) * 255) : 0;
-      md[i * 4 + 3] = alpha;
-      if (alpha > 128) fgCount++;
+          const low = Math.max(0.05, threshold - 0.2);
+          const count = Math.min(mask.length, mw * mh);
+          maskLength = count;
+          for (let i = 0; i < count; i++) {
+            const c = mask[i];
+            const alpha = c >= threshold ? 255 : c > low ? Math.round(((c - low) / (threshold - low)) * 255) : 0;
+            md[i * 4 + 3] = alpha;
+            if (alpha > 128) fgCount++;
+          }
+          mctx.putImageData(maskImg, 0, 0);
+        }
+      } finally {
+        res?.close?.();
+      }
+
+      // Draw high-res brightened person crop
+      src = document.createElement('canvas');
+      src.width = w; src.height = h;
+      const sctx = src.getContext('2d');
+      sctx.imageSmoothingEnabled = true;
+      sctx.imageSmoothingQuality = 'high';
+      sctx.filter = `brightness(${brightness.toFixed(2)}) contrast(${contrast}) saturate(1.06)`;
+      sctx.drawImage(bmp, sx, sy, sWidth, sHeight, 0, 0, w, h);
+      sctx.filter = 'none';
+    } finally {
+      bmp.close?.();
     }
-    mctx.putImageData(maskImg, 0, 0);
-
-    // Draw high-res brightened person crop
-    const src = document.createElement('canvas');
-    src.width = w; src.height = h;
-    const sctx = src.getContext('2d');
-    sctx.imageSmoothingEnabled = true;
-    sctx.imageSmoothingQuality = 'high';
-    sctx.filter = `brightness(${brightness.toFixed(2)}) contrast(${contrast}) saturate(1.06)`;
-    sctx.drawImage(bmp, sx, sy, sWidth, sHeight, 0, 0, w, h);
-    sctx.filter = 'none';
 
     const minFgRatio = isFullFrame && !cropBox ? 0.008 : 0.03;
-    if (fgCount / mask.length < minFgRatio) {
+    if (!maskLength || fgCount / maskLength < minFgRatio) {
       const b = Math.min(outlinePx, 8);
       const fb = document.createElement('canvas');
       fb.width = w + b * 2;
@@ -628,7 +650,7 @@ class FrigateCutoutsBase extends HTMLElement {
   }
 
   getCacheSuffix(outlineColor) {
-    return `v4:${this.config.threshold}:${this.config.outline_px}:${this.config.target_luminance}:${this.config.contrast}:${outlineColor}`;
+    return `v5:${this.config.threshold}:${this.config.outline_px}:${this.config.target_luminance}:${this.config.contrast}:${outlineColor}`;
   }
 
   async fetchFrigateEvents(fetchLimit = 40, days = 14) {
@@ -670,8 +692,13 @@ class FrigateCutoutsBase extends HTMLElement {
         const resp = await this._hass.fetchWithAuth(`/api/frigate/notifications/${ev.id}/snapshot.jpg?crop=${cropParam}&bbox=0`);
         const blob = await resp.blob();
         if (segmenter) {
-          src = await this.makeSticker(blob, segmenter, outlineColor, cropBox, Boolean(isGroup));
-          if (db) this.setCached(db, cacheKey, src);
+          try {
+            src = await this.makeSticker(blob, segmenter, outlineColor, cropBox, Boolean(isGroup));
+            if (db) this.setCached(db, cacheKey, src);
+          } catch (err) {
+            console.warn('[frigate-cutouts-card] Sticker segmentation failed, falling back to snapshot:', err);
+            src = URL.createObjectURL(blob);
+          }
         } else {
           src = URL.createObjectURL(blob);
         }

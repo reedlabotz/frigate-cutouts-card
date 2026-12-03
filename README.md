@@ -9,7 +9,7 @@ A Home Assistant Lovelace card (HACS-compatible) that displays recent **Frigate*
 * **Adaptive brightness & contrast** for dim porch shots, with automatic fallback to a rounded white-bordered frame on dark night/IR shots
 * **5-minute person deduping** (treats unlabeled detections within the same camera's 5-minute window as the same person, preferring recognized `sub_label`s)
 * **Tap any sticker** to view the full uncropped snapshot
-* **Visual UI Card Editor** for all parameters (`instance_id`, `cameras`, `limit`, `dedupe_minutes`, `threshold`, `outline_px`, `target_luminance`, `contrast`, `tilt`, `unknown_label`)
+* **Visual UI Card Editor** for all parameters (`instance_id`, `cameras`, `limit`, `dedupe_minutes`, `cutout`, `threshold`, `outline_px`, `target_luminance`, `contrast`, `tilt`, `unknown_label`)
 
 ## Installation via HACS / Marketplace
 

@@ -4,6 +4,7 @@ const DEFAULT_CONFIG = {
   zones: '',
   limit: 10,
   dedupe_minutes: 5,
+  cutout: true,
   threshold: 0.55,
   outline_px: 12,
   target_luminance: 145,
@@ -474,6 +475,7 @@ class FrigateCutoutsBase extends HTMLElement {
   }
 
   async makeSticker(blob, segmenter, outlineColor = '#FFFFFF', cropBox = null, isFullFrame = false) {
+    const useCutout = this.config.cutout !== false && Boolean(segmenter);
     const threshold = Number(this.config.threshold) || 0.55;
     const outlinePx = Number(this.config.outline_px) ?? 12;
     const targetLum = Number(this.config.target_luminance) ?? 145;
@@ -503,41 +505,43 @@ class FrigateCutoutsBase extends HTMLElement {
       rctx.drawImage(bmp, sx, sy, sWidth, sHeight, 0, 0, sw, sh);
       const brightness = this.computeAdaptiveBrightness(rctx, sw, sh, targetLum);
 
-      const segCanvas = document.createElement('canvas');
-      segCanvas.width = sw; segCanvas.height = sh;
-      const segCtx = segCanvas.getContext('2d');
-      segCtx.filter = `brightness(${brightness.toFixed(2)}) contrast(${contrast}) saturate(1.06)`;
-      segCtx.drawImage(bmp, sx, sy, sWidth, sHeight, 0, 0, sw, sh);
-      segCtx.filter = 'none';
+      if (useCutout) {
+        const segCanvas = document.createElement('canvas');
+        segCanvas.width = sw; segCanvas.height = sh;
+        const segCtx = segCanvas.getContext('2d');
+        segCtx.filter = `brightness(${brightness.toFixed(2)}) contrast(${contrast}) saturate(1.06)`;
+        segCtx.drawImage(bmp, sx, sy, sWidth, sHeight, 0, 0, sw, sh);
+        segCtx.filter = 'none';
 
-      const res = segmenter.segment(segCanvas);
-      try {
-        const confMask = res?.confidenceMasks?.[0];
-        const mask = confMask ? confMask.getAsFloat32Array() : null;
-        const mw = confMask?.width || sw;
-        const mh = confMask?.height || sh;
+        const res = segmenter.segment(segCanvas);
+        try {
+          const confMask = res?.confidenceMasks?.[0];
+          const mask = confMask ? confMask.getAsFloat32Array() : null;
+          const mw = confMask?.width || sw;
+          const mh = confMask?.height || sh;
 
-        // Build smooth alpha mask at seg resolution
-        maskCanvas = document.createElement('canvas');
-        maskCanvas.width = mw; maskCanvas.height = mh;
-        if (mask && mask.length) {
-          const mctx = maskCanvas.getContext('2d');
-          const maskImg = mctx.createImageData(mw, mh);
-          const md = maskImg.data;
+          // Build smooth alpha mask at seg resolution
+          maskCanvas = document.createElement('canvas');
+          maskCanvas.width = mw; maskCanvas.height = mh;
+          if (mask && mask.length) {
+            const mctx = maskCanvas.getContext('2d');
+            const maskImg = mctx.createImageData(mw, mh);
+            const md = maskImg.data;
 
-          const low = Math.max(0.05, threshold - 0.2);
-          const count = Math.min(mask.length, mw * mh);
-          maskLength = count;
-          for (let i = 0; i < count; i++) {
-            const c = mask[i];
-            const alpha = c >= threshold ? 255 : c > low ? Math.round(((c - low) / (threshold - low)) * 255) : 0;
-            md[i * 4 + 3] = alpha;
-            if (alpha > 128) fgCount++;
+            const low = Math.max(0.05, threshold - 0.2);
+            const count = Math.min(mask.length, mw * mh);
+            maskLength = count;
+            for (let i = 0; i < count; i++) {
+              const c = mask[i];
+              const alpha = c >= threshold ? 255 : c > low ? Math.round(((c - low) / (threshold - low)) * 255) : 0;
+              md[i * 4 + 3] = alpha;
+              if (alpha > 128) fgCount++;
+            }
+            mctx.putImageData(maskImg, 0, 0);
           }
-          mctx.putImageData(maskImg, 0, 0);
+        } finally {
+          res?.close?.();
         }
-      } finally {
-        res?.close?.();
       }
 
       // Draw high-res brightened person crop
@@ -554,16 +558,18 @@ class FrigateCutoutsBase extends HTMLElement {
     }
 
     const minFgRatio = isFullFrame && !cropBox ? 0.008 : 0.03;
-    if (!maskLength || fgCount / maskLength < minFgRatio) {
-      const b = Math.min(outlinePx, 8);
+    if (!useCutout || !maskLength || fgCount / maskLength < minFgRatio) {
+      const b = Math.min(Math.max(0, outlinePx), 8);
       const fb = document.createElement('canvas');
       fb.width = w + b * 2;
       fb.height = h + b * 2;
       const fctx = fb.getContext('2d');
-      fctx.fillStyle = outlineColor;
-      fctx.beginPath();
-      fctx.roundRect(0, 0, fb.width, fb.height, 20);
-      fctx.fill();
+      if (b > 0) {
+        fctx.fillStyle = outlineColor;
+        fctx.beginPath();
+        fctx.roundRect(0, 0, fb.width, fb.height, 20);
+        fctx.fill();
+      }
       fctx.save();
       fctx.beginPath();
       fctx.roundRect(b, b, w, h, 14);
@@ -650,7 +656,8 @@ class FrigateCutoutsBase extends HTMLElement {
   }
 
   getCacheSuffix(outlineColor) {
-    return `v5:${this.config.threshold}:${this.config.outline_px}:${this.config.target_luminance}:${this.config.contrast}:${outlineColor}`;
+    const cutoutFlag = this.config.cutout !== false ? '1' : '0';
+    return `v5:${cutoutFlag}:${this.config.threshold}:${this.config.outline_px}:${this.config.target_luminance}:${this.config.contrast}:${outlineColor}`;
   }
 
   async fetchFrigateEvents(fetchLimit = 40, days = 14) {
@@ -691,12 +698,13 @@ class FrigateCutoutsBase extends HTMLElement {
       try {
         const resp = await this._hass.fetchWithAuth(`/api/frigate/notifications/${ev.id}/snapshot.jpg?crop=${cropParam}&bbox=0`);
         const blob = await resp.blob();
-        if (segmenter) {
+        const useCutout = this.config.cutout !== false;
+        if (!useCutout || segmenter) {
           try {
             src = await this.makeSticker(blob, segmenter, outlineColor, cropBox, Boolean(isGroup));
             if (db) this.setCached(db, cacheKey, src);
           } catch (err) {
-            console.warn('[frigate-cutouts-card] Sticker segmentation failed, falling back to snapshot:', err);
+            console.warn('[frigate-cutouts-card] Sticker rendering failed, falling back to snapshot:', err);
             src = URL.createObjectURL(blob);
           }
         } else {
@@ -734,7 +742,9 @@ class FrigateCutoutsCard extends FrigateCutoutsBase {
 
       const db = await this.openDB().catch(() => null);
       let segmenter = null;
-      try { segmenter = await getSharedSegmenter(); } catch (_) {}
+      if (this.config.cutout !== false) {
+        try { segmenter = await getSharedSegmenter(); } catch (_) {}
+      }
 
       const outlineColor = this.getStickerOutlineColor();
       const cacheSuffix = this.getCacheSuffix(outlineColor);
@@ -842,12 +852,16 @@ class FrigateCutoutsCardEditor extends HTMLElement {
             <input type="number" data-key="label_confidence_threshold" min="0" max="1" step="0.05" value="${c.label_confidence_threshold}" />
           </label>
         </div>
+        <label>Multiple People Mode
+          <select data-key="group_mode">
+            <option value="individual" ${c.group_mode !== 'grouped' ? 'selected' : ''}>Individual (one sticker per person)</option>
+            <option value="grouped" ${c.group_mode === 'grouped' ? 'selected' : ''}>Grouped (combine nearby events)</option>
+          </select>
+        </label>
         <div class="row">
-          <label>Multiple People Mode
-            <select data-key="group_mode">
-              <option value="individual" ${c.group_mode !== 'grouped' ? 'selected' : ''}>Individual (one sticker per person)</option>
-              <option value="grouped" ${c.group_mode === 'grouped' ? 'selected' : ''}>Grouped (combine nearby events)</option>
-            </select>
+          <label class="chk">
+            <input type="checkbox" data-key="cutout" ${c.cutout !== false ? 'checked' : ''} />
+            Cut out background (stickers)
           </label>
           <label class="chk">
             <input type="checkbox" data-key="tilt" ${c.tilt ? 'checked' : ''} />
@@ -1428,7 +1442,9 @@ class FrigateCutoutsTimelineCard extends FrigateCutoutsBase {
 
       const db = await this.openDB().catch(() => null);
       let segmenter = null;
-      try { segmenter = await getSharedSegmenter(); } catch (_) {}
+      if (this.config.cutout !== false) {
+        try { segmenter = await getSharedSegmenter(); } catch (_) {}
+      }
       const outlineColor = this.getStickerOutlineColor();
       const cacheSuffix = this.getCacheSuffix(outlineColor);
       this._stickerCtx = { db, segmenter, outlineColor, cacheSuffix };
@@ -1549,6 +1565,10 @@ class FrigateCutoutsTimelineCardEditor extends HTMLElement {
           <label class="chk">
             <input type="checkbox" data-key="show_zones" ${c.show_zones !== false ? 'checked' : ''} />
             Show zones
+          </label>
+          <label class="chk">
+            <input type="checkbox" data-key="cutout" ${c.cutout !== false ? 'checked' : ''} />
+            Cut out background (stickers)
           </label>
         </div>
       </div>
